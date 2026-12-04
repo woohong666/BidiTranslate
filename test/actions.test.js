@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import * as lib from "../BidiTranslate.popclipext/lib.js";
 
@@ -259,4 +261,12 @@ test("custom action follows resultdisplay setting and long chunking reports prog
   await chunked.run("第一段。\n\n第二段。", { maxchars: "6", resultdisplay: "compact" });
   assert(chunked.previews.some(p => p.text.includes("正在翻译第 1/2 段")));
   assert(chunked.previews.some(p => p.text.includes("正在翻译第 2/2 段")));
+});
+
+test("macOS reader panel.js passes live JXA/AppKit self-test", { skip: process.platform !== "darwin" }, () => {
+  const panelPath = fileURLToPath(new URL("../BidiTranslate.popclipext/panel.js", import.meta.url));
+  const tmpFile = "/tmp/bidi-panel-selftest-" + process.pid + ".txt";
+  writeFileSync(tmpFile, "第一段译文。\n\n第二段译文。", "utf8");
+  const out = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", panelPath, tmpFile, "--self-test"], { encoding: "utf8" }).trim();
+  assert.match(out, /^OK:\d+x\d+$/);
 });

@@ -1,18 +1,17 @@
 // panel.js — macOS 原生轻量分段阅读窗（JXA + AppKit，由 Config.js 后台拉起）
 ObjC.import("Cocoa");
 ObjC.import("Foundation");
+ObjC.import("AppKit");
 ObjC.import("stdlib");
 
 function readAndRemove(path) {
   const fm = $.NSFileManager.defaultManager;
-  const err = Ref();
-  const content = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, err);
+  const content = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
   try { fm.removeItemAtPathError(path, null); } catch (_) {}
   return content ? ObjC.unwrap(content) : "";
 }
 
 function replacePreviousInstance(pidPath) {
-  const fm = $.NSFileManager.defaultManager;
   const myPid = $.NSProcessInfo.processInfo.processIdentifier;
   try {
     const prev = $.NSString.stringWithContentsOfFileEncodingError(pidPath, $.NSUTF8StringEncoding, null);
@@ -62,27 +61,41 @@ function run(argv) {
   const topInset = 28;
   const footerHeight = 32;
 
-  // 段落样式：正常字号 + 舒适行距和段间距，适合分段长文阅读
+  const scrollWidth = width - padX * 2;
+  const scrollView = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(padX, footerHeight + 8, scrollWidth, 300));
+  scrollView.setHasVerticalScroller(true);
+  scrollView.setHasHorizontalScroller(false);
+  scrollView.setAutohidesScrollers(true);
+  scrollView.setDrawsBackground(false);
+  scrollView.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable);
+
+  const textView = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, scrollWidth, 300));
+  textView.setEditable(false);
+  textView.setSelectable(true);
+  textView.setDrawsBackground(false);
+  textView.setVerticallyResizable(true);
+  textView.setHorizontallyResizable(false);
+  textView.setTextContainerInset($.NSMakeSize(2, 4));
+  textView.setAutoresizingMask($.NSViewWidthSizable);
+  textView.textContainer.setContainerSize($.NSMakeSize(scrollWidth - 16, 100000));
+  textView.textContainer.setWidthTracksTextView(true);
+
   const paragraph = $.NSMutableParagraphStyle.alloc.init;
   paragraph.setLineSpacing(5);
   paragraph.setParagraphSpacing(10);
   paragraph.setLineBreakMode($.NSLineBreakByWordWrapping);
 
-  const font = $.NSFont.systemFontOfSize(15);
-  const attrs = $.NSDictionary.dictionaryWithObjectsForKeys(
-    [font, $.NSColor.labelColor, paragraph],
-    [$.NSFontAttributeName, $.NSForegroundColorAttributeName, $.NSParagraphStyleAttributeName]
-  );
-  const attrStr = $.NSAttributedString.alloc.initWithStringAttributes(text, attrs);
+  textView.setFont($.NSFont.systemFontOfSize(15));
+  textView.setTextColor($.NSColor.labelColor);
+  textView.setDefaultParagraphStyle(paragraph);
+  textView.setString(text);
+  const fullRange = $.NSMakeRange(0, textView.textStorage.length);
+  textView.textStorage.addAttributeValueRange($.NSParagraphStyleAttributeName, paragraph, fullRange);
 
-  // 预计算文本渲染高度，自适应窗口大小
-  const textContainerWidth = width - padX * 2 - 20;
-  const measureBounds = attrStr.boundingRectWithSizeOptionsContext(
-    $.NSMakeSize(textContainerWidth, 100000),
-    $.NSStringDrawingUsesLineFragmentOrigin | $.NSStringDrawingUsesFontLeading,
-    null
-  );
-  const neededHeight = Math.ceil(measureBounds.size.height) + topInset + footerHeight + 28;
+  // 用 layoutManager 精确计算排版后的文本高度
+  textView.layoutManager.ensureLayoutForTextContainer(textView.textContainer);
+  const usedRect = textView.layoutManager.usedRectForTextContainer(textView.textContainer);
+  const neededHeight = Math.ceil(usedRect.size.height) + topInset + footerHeight + 28;
   const height = Math.max(minHeight, Math.min(maxHeight, neededHeight));
 
   const x = Math.round(visible.origin.x + (visible.size.width - width) / 2);
@@ -108,43 +121,24 @@ function run(argv) {
   panel.setMinSize($.NSMakeSize(320, 120));
 
   const contentView = panel.contentView;
-
-  // 滚动文本区域
-  const scrollFrame = $.NSMakeRect(padX, footerHeight + 8, width - padX * 2, height - topInset - footerHeight - 8);
-  const scrollView = $.NSScrollView.alloc.initWithFrame(scrollFrame);
-  scrollView.setHasVerticalScroller(true);
-  scrollView.setHasHorizontalScroller(false);
-  scrollView.setAutohidesScrollers(true);
-  scrollView.setDrawsBackground(false);
-  scrollView.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable);
-
-  const textView = $.NSTextView.alloc.initWithFrame($.NSMakeRect(0, 0, scrollFrame.size.width, scrollFrame.size.height));
-  textView.setEditable(false);
-  textView.setSelectable(true);
-  textView.setDrawsBackground(false);
-  textView.setVerticallyResizable(true);
-  textView.setHorizontallyResizable(false);
-  textView.setTextContainerInset($.NSMakeSize(2, 4));
-  textView.setAutoresizingMask($.NSViewWidthSizable);
-  textView.textContainer.setWidthTracksTextView(true);
-  textView.textStorage.setAttributedString(attrStr);
-
+  const scrollHeight = height - topInset - footerHeight - 8;
+  scrollView.setFrame($.NSMakeRect(padX, footerHeight + 8, scrollWidth, scrollHeight));
+  textView.setFrame($.NSMakeRect(0, 0, scrollWidth, Math.max(scrollHeight, Math.ceil(usedRect.size.height) + 12)));
   scrollView.setDocumentView(textView);
   contentView.addSubview(scrollView);
 
-  // 底部轻量提示栏
   const hint = $.NSTextField.labelWithString("已复制到剪贴板 · Esc 或点击外部关闭");
-  hint.setFrame($.NSMakeRect(padX, 8, width - padX * 2, 18));
+  hint.setFrame($.NSMakeRect(padX, 8, scrollWidth, 18));
   hint.setFont($.NSFont.systemFontOfSize(11));
   hint.setTextColor($.NSColor.secondaryLabelColor);
   hint.setAutoresizingMask($.NSViewWidthSizable | $.NSViewMaxYMargin);
   contentView.addSubview(hint);
 
-  // 退出回调：关闭窗口 / 失焦 / 按 Esc 或 Cmd+W
+  let shownAt = 0;
+
   ObjC.registerSubclass({
     name: "BidiPanelDelegate",
     superclass: "NSObject",
-    protocols: ["NSWindowDelegate", "NSApplicationDelegate"],
     methods: {
       "windowWillClose:": {
         types: ["void", ["id"]],
@@ -152,7 +146,10 @@ function run(argv) {
       },
       "applicationDidResignActive:": {
         types: ["void", ["id"]],
-        implementation: function () { app.terminate(null); },
+        implementation: function () {
+          if (shownAt && Date.now() - shownAt < 350) return;
+          app.terminate(null);
+        },
       },
     },
   });
@@ -160,7 +157,6 @@ function run(argv) {
   panel.setDelegate(delegate);
   app.setDelegate(delegate);
 
-  // 快捷键监听：Esc / Cmd+W 关闭，Cmd+C 复制选中内容，Cmd+A 全选
   $.NSEvent.addLocalMonitorForEventsMatchingMaskHandler($.NSEventMaskKeyDown, function (event) {
     const keyCode = event.keyCode;
     const flags = event.modifierFlags & $.NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -181,6 +177,11 @@ function run(argv) {
     return event;
   });
 
+  if (String(argv[1] || "") === "--self-test") {
+    return "OK:" + width + "x" + height;
+  }
+
+  shownAt = Date.now();
   panel.makeKeyAndOrderFront(null);
   app.activateIgnoringOtherApps(true);
   app.run;
