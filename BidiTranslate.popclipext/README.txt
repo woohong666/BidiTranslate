@@ -1,22 +1,24 @@
-双向翻译 (Bidi Translate) — PopClip 扩展 v15.0
+双向翻译 (Bidi Translate) — PopClip 扩展 v15.1
 ===============================================
 
-这一版在 v14.0 基础上增加：SSE 流式显示、OpenCode Go 的 Responses / Anthropic Messages 协议支持，以及协议自动识别和手动覆盖。
-保留原有设置；模型选项通过 PopClip 的 migrateFrom 迁移已有非空选择。旧版空模型选项升级后显示 DeepSeek V4.1 Flash。
+新增日语方向，更新 OpenCode Go 接口，并修复流式中断和长文本分段。主接口默认使用 DeepSeek 官方。
 
 主栏按钮
 --------
 1. 翻译
-   主栏唯一的翻译入口，按设置里的“目标语言”翻译。自动模式：中文 -> English，其它语言 -> 简体中文。
+   按设置里的“目标语言”翻译。默认中文 -> English，其它语言 -> 简体中文。
    结果进入剪贴板并预览；点预览可粘贴。
 
-2. 翻译并替换
+2. 翻译（日语方向）
+   中文 -> 日本語，其它语言 -> 简体中文。设置的“目标语言”也可选日语自动方向。
+
+3. 翻译并替换
    仅在支持 Paste 的输入处显示；直接把译文替换选中文字，并恢复原剪贴板。
 
-3. 备选译法
+4. 备选译法
    按设置生成 2/3/4 个不同表达，复制到剪贴板并大字显示。
 
-4. 更多 ▸
+5. 更多 ▸
    - 朗读原文 / 朗读译文：macOS say，点击 PopClip 转圈可停止。
    - 译成…：一次性指定目标语言，不改变设置。
    - 双语对照：译文 + 原文，大字显示。
@@ -44,19 +46,19 @@ DeepSeek 当前默认明确选中 V4.1 Flash，API 模型名为 deepseek-flash�
 
 备用接口与重试
 --------------
-在设置中打开“主接口失败时使用备用接口”后，翻译、学习卡、命名风格和自定义动作遇到限流、超时或 5xx 时，会使用“第二个预设 / 模型”重试。
-第二个接口必须有有效 API Key，且不能与主接口使用完全相同的地址和模型；该功能默认关闭，避免用户不知情地产生第二次用量。
-每次请求遇到 408、429、5xx 或网络超时会自动重试一次；401/403、400 等配置或参数错误不会重试。
+默认启用备用接口，第二个预设为 OpenCode Go。请在“第二个 API Key”填写独立的 Go Key。
+主接口遇到额度不足、限流、网络错误、5xx 或无有效译文时，PopClip 会提示切换并向备用接口发送所选文字。401/403 会提示检查凭据。
+升级后，如旧设置仍保留，请检查备用开关和第二个预设。
 
 流式显示
 --------
 默认打开“流式显示结果”。Chat Completions、Responses 和 Anthropic Messages 的 SSE 内容会逐步更新 PopClip 预览；完整结果返回后才执行复制或粘贴。
-如果代理不支持 `stream=true`，扩展会自动改用普通完整响应。模型对比固定使用普通响应，避免两个模型同时刷新同一个预览。
+如果代理不支持流式或传输中断，扩展会自动请求普通完整响应。模型对比固定使用普通响应。
 
 OpenCode Go（实验性）
 ---------------------
-在“接口预设”选择 OpenCode Go，并在 API Key 中填写 OpenCode Console 创建的 Go Key。默认地址为 https://opencode.ai/zen/go/v1。
-此适配会发送 Bearer Key、User-Agent `BidiTranslate-PopClip/15.0` 和每次翻译独立的 `x-opencode-session`。
+作为备用时在“第二个 API Key”填写 OpenCode Console 创建的 Go Key；使用默认 DeepSeek V4.1 Flash 需在 Go 工作区启用 Global 地区。
+默认地址为 https://opencode.ai/inference/go，各协议使用对应路径。同一请求的重试沿用 x-opencode-session。
 
 下拉列表基于 2026-09-25 官方目录，现已支持三类协议：DeepSeek / GLM / Kimi / MiMo 等 `/chat/completions`；GPT、Grok、Muse Spark 的 `/responses`；Qwen、MiniMax 的 Anthropic `/messages`。
 “OpenCode Go 协议”默认自动识别；使用 Other…填写新模型时，可手动选择 Chat Completions、Responses 或 Anthropic Messages。PopClip 设置列表仍是静态目录，可用“Go 模型目录”查看实时 ID。
@@ -71,12 +73,11 @@ DeepSeek 官方 API 默认开启思考模式；本扩展默认勾选“关闭思
 
 语言检测 / 朗读
 ----------------
-自动翻译由模型判断原文语言；朗读语音仍使用“文字系统 + 常见词/特征字符”的轻量启发式。
-检测之前会忽略 URL、邮箱和代码片段，减少混合文本误判。纯汉字可能同时是中文或日文，学习卡在这种情况下会交给模型判断。
+常规自动翻译由模型判断原文语言。分段翻译和朗读通过文字系统和常见词判断。纯汉字长文按中文识别；遇到纯汉字日文，可在“更多 → 译成…”中指定中文。
 
 超长文本保护
 ------------
-默认每次 API 请求最多 24000 个 Unicode 字符，打开“长文本自动分段翻译”后，超出部分会按段顺序翻译并合并，可能产生多次请求。
+默认每次 API 请求最多 24000 个 Unicode 字符。超出后按一个目标语言顺序分段翻译，保留源文间距。一旦切换到备用接口，后续分段继续使用它。
 备选译法、模型对比、学习卡和命名风格不自动分段；填写 0 表示不限制且不触发分段。这个值不是任何厂商的 API 上限，只是本扩展的 UX 安全阈值。
 
 额外请求参数
@@ -103,7 +104,7 @@ DeepSeek 官方 API 默认开启思考模式；本扩展默认勾选“关闭思
 - Kimi:       https://api.moonshot.cn/v1
 - StepFun:    https://api.stepfun.com/v1
 - OpenAI:     https://api.openai.com/v1
-- OpenCode Go: https://opencode.ai/zen/go/v1
+- OpenCode Go: https://opencode.ai/inference/go
 
 按 App 禁用
 -----------
@@ -122,5 +123,5 @@ PopClip Options: https://www.popclip.app/dev/options
 DeepSeek API 更新日志: https://api-docs.deepseek.com/zh-cn/updates/
 DeepSeek 模型与价格: https://api-docs.deepseek.com/zh-cn/quick_start/pricing/
 DeepSeek 思考模式: https://api-docs.deepseek.com/guides/thinking_mode
-OpenCode Go: https://opencode.ai/v2/docs/console/go
+OpenCode Go: https://opencode.ai/docs/console/go/
 GLM 思考模式: https://docs.z.ai/guides/capabilities/thinking

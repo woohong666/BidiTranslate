@@ -10,7 +10,7 @@ import axios from "axios";
 import {
   PRESETS, VOICE, HAS_LETTER, NAMING_PROMPT, MODEL_VALUES, MODEL_LABELS,
   DEFAULT_MAX_INPUT_CHARS, characterCount, guardInput, maxCharsOf, splitTextByLimit,
-  thinkOffFor, protocolFor, detectSourceKey, targetKeyOf, resolveLearningTarget,
+  thinkOffFor, protocolFor, detectSourceKey, targetKeyOf, autoTargetFor, resolveLearningTarget,
   buildPrompt, buildLearningPrompt, cleanOutput, parseExtraBody,
   provider1, provider2, toNaming,
 } from "./lib.js";
@@ -40,7 +40,7 @@ const options = [
   { identifier: "apikey", type: "secret", label: "API Key", description: "密钥保存在 macOS 钥匙串。OpenCode Go 请填 OpenCode Console 生成的 Go API Key。" },
   { identifier: "modelChoice", migrateFrom: "model", type: "multiple", label: "模型", allowNone: true, allowOther: true,
     values: MODEL_VALUES, valueLabels: MODEL_LABELS, defaultValue: "deepseek-flash",
-    description: "默认 DeepSeek V4.1 Flash（API 模型名 deepseek-flash）；OpenCode Go 仅列出 Chat Completions 兼容模型；选“None”使用当前预设默认模型，“Other…”可手填兼容模型 ID。" },
+    description: "选“None”使用当前预设的默认模型；“Other…”可手填模型 ID。DeepSeek 默认 deepseek-flash，OpenCode Go 默认 deepseek-v4.1-flash。" },
   { identifier: "baseurl", type: "string", label: "自定义 Base URL / 代理（可选）", description: "留空用预设地址。填写后会按自定义地址发送，适合兼容 API / 代理。" },
   { identifier: "goprotocol", type: "multiple", label: "OpenCode Go 协议",
     values: ["auto", "chat", "responses", "anthropic"],
@@ -48,8 +48,8 @@ const options = [
     defaultValue: "auto",
     description: "通常保持自动。使用 Go 的 Other…模型时，可手动指定它的 API 协议。" },
   { identifier: "target", type: "multiple", label: "目标语言",
-    values: ["auto", "zh", "en", "ja", "ko", "ru", "fr", "de", "es", "pt", "it", "ar", "th", "vi"],
-    valueLabels: ["自动（中文→英文，其它→中文）", "中文", "English", "日本語", "한국어", "Русский", "Français", "Deutsch", "Español", "Português", "Italiano", "العربية", "ไทย", "Tiếng Việt"],
+    values: ["auto", "auto-ja", "zh", "en", "ja", "ko", "ru", "fr", "de", "es", "pt", "it", "ar", "th", "vi"],
+    valueLabels: ["自动（中文→英文，其它→中文）", "自动（中文→日文，其它→中文）", "中文", "English", "日本語", "한국어", "Русский", "Français", "Deutsch", "Español", "Português", "Italiano", "العربية", "ไทย", "Tiếng Việt"],
     allowOther: true, defaultValue: "auto",
     description: "也可点“其它…”自由输入语言名，如 Traditional Chinese、Cantonese、Latin。" },
   { identifier: "tone", type: "multiple", label: "语气 / 领域",
@@ -63,8 +63,8 @@ const options = [
     description: "默认勾选。各模型按能力关闭思考或降为 low；GLM-5.3 / Flash 不支持关闭思考，会自动使用 low。自定义 Base URL 不注入参数。" },
   { identifier: "streaming", type: "boolean", label: "流式显示结果", defaultValue: true,
     description: "翻译生成过程中逐步更新 PopClip 预览；不支持流式的接口会自动回退为完整响应。粘贴仍在完整结果返回后执行。" },
-  { identifier: "fallback", type: "boolean", label: "主接口失败时使用备用接口", defaultValue: false,
-    description: "启用后，主接口遇到限流、超时或 5xx 时，使用“第二个预设 / 模型”重试。需要配置第二个 API Key；可能产生额外用量。" },
+  { identifier: "fallback", type: "boolean", label: "主接口失败时使用备用接口", defaultValue: true,
+    description: "主接口遇到额度不足、限流、网络错误、5xx 或无有效译文时，使用已配置的第二个接口。跨厂商需要第二个 API Key，选中文字会发送给备用接口。" },
   { identifier: "chunklong", type: "boolean", label: "长文本自动分段翻译", defaultValue: true,
     description: `超过每次请求上限（默认 ${DEFAULT_MAX_INPUT_CHARS} 字符）时按段翻译并合并。会产生多次请求；“备选译法”和模型对比不自动分段。` },
   { identifier: "temperature", type: "string", label: "Temperature", description: "默认 0.3；留空则不发送。部分自定义模型不接受时可清空。", defaultValue: "0.3" },
@@ -83,7 +83,7 @@ const options = [
   { identifier: "preset2", type: "multiple", label: "第二个预设",
     values: ["same", "deepseek", "qwen", "zhipu", "kimi", "stepfun", "openai", "opencodego"],
     valueLabels: ["与当前相同（只比模型）", "DeepSeek", "通义 Qwen", "智谱 GLM", "Kimi", "StepFun", "OpenAI", "OpenCode Go（实验）"],
-    defaultValue: "same" },
+    defaultValue: "opencodego" },
   { identifier: "apikey2", type: "secret", label: "第二个 API Key（可选）", description: "跨厂商对比时才需要；不会把第一个厂商的 Key 发送给第二家。" },
   { identifier: "model2", type: "multiple", label: "第二个模型", allowNone: true, allowOther: true,
     values: MODEL_VALUES, valueLabels: MODEL_LABELS, defaultValue: "",
@@ -106,12 +106,11 @@ function responseStatus(e) {
 
 function retryableError(e) {
   const status = responseStatus(e);
-  return !status || [408, 409, 425, 429, 500, 502, 503, 504].includes(status);
+  return !status || [408, 409, 425, 429].includes(status) || (status >= 500 && status < 600);
 }
 
-function settingsError(e) {
-  const message = errorMessage(e);
-  return /^settings error|^not signed in|API Key 无效|API Key 无权限/i.test(message);
+function canceledRequest(e) {
+  return e && (e.code === "ERR_CANCELED" || e.name === "AbortError" || e.terminationReason === "uncaughtSignal");
 }
 
 function responseDetail(e) {
@@ -123,15 +122,11 @@ function responseDetail(e) {
 
 function contentText(content) {
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content.map(item => {
-      if (typeof item === "string") return item;
-      if (!item || typeof item !== "object") return "";
-      return item.text || item.content || item.output_text || "";
-    }).join("");
-  }
-  return content && typeof content === "object"
-    ? String(content.text || content.content || content.output_text || "") : "";
+  if (Array.isArray(content)) return content.map(contentText).join("");
+  if (!content || typeof content !== "object") return "";
+  if (content.type && !["text", "output_text"].includes(content.type)) return "";
+  const value = content.text ?? content.content ?? content.output_text;
+  return typeof value === "string" ? value : "";
 }
 
 function responseText(data, protocol) {
@@ -156,14 +151,33 @@ function streamDelta(data, protocol) {
     return contentText(delta && delta.content);
   }
   if (protocol === "responses") {
-    return data.type === "response.output_text.delta" || data.type === "output_text.delta"
-      ? String(data.delta || "") : "";
+    return ["response.output_text.delta", "output_text.delta"].includes(data.type) ? contentText(data.delta) : "";
   }
   return data.type === "content_block_delta" && data.delta
-    ? String(data.delta.text || "") : "";
+    ? contentText(data.delta.text) : "";
 }
 
-function protocolEndpoint(base, protocol) {
+function finishState(data, protocol) {
+  if (!data || typeof data !== "object") return "";
+  if (data.error || ["error", "response.failed", "response.incomplete", "response.refusal.done"].includes(data.type)) return "invalid";
+  if (protocol === "responses") {
+    if (data.type === "response.completed" || data.status === "completed") return "complete";
+    return ["failed", "incomplete", "cancelled"].includes(data.status) ? "invalid" : "";
+  }
+  if (protocol === "anthropic") {
+    const reason = data.stop_reason || data.delta?.stop_reason;
+    if (reason && !["end_turn", "stop_sequence"].includes(reason)) return "invalid";
+    return data.type === "message_stop" ? "complete" : "";
+  }
+  const reason = data.choices?.[0]?.finish_reason;
+  return reason ? (reason === "stop" ? "complete" : "invalid") : "";
+}
+
+function protocolEndpoint(p, protocol) {
+  let base = p.base;
+  if (p.presetName === "opencodego" && !p.usingCustomBase) {
+    base += protocol === "anthropic" ? "/anthropic/v1" : "/openai/v1";
+  }
   if (protocol === "responses") return base + "/responses";
   if (protocol === "anthropic") return base + "/messages";
   return base + "/chat/completions";
@@ -172,15 +186,14 @@ function protocolEndpoint(base, protocol) {
 function requestHeaders(p, protocol) {
   const headers = { "Content-Type": "application/json" };
   if (p.presetName === "opencodego" && protocol === "anthropic") {
-    headers["x-api-key"] = p.key;
     headers["anthropic-version"] = "2023-06-01";
-  } else {
-    headers.Authorization = "Bearer " + p.key;
   }
+  if (p.presetName === "opencodego" && p.usingCustomBase && protocol === "anthropic") headers["x-api-key"] = p.key;
+  else headers.Authorization = "Bearer " + p.key;
   if (p.presetName === "opencodego") {
     // Each PopClip translation is a one-request conversation; identify the client truthfully.
-    headers["User-Agent"] = "BidiTranslate-PopClip/15.0";
-    headers["x-opencode-session"] = util.randomUuid();
+    headers["User-Agent"] = "BidiTranslate-PopClip/15.1";
+    headers["x-opencode-session"] = "ses_" + util.randomUuid();
   }
   return headers;
 }
@@ -219,36 +232,60 @@ function httpError(status, data) {
   return e;
 }
 
+function invalidTranslation(message) {
+  const error = new Error(message);
+  error.invalidTranslation = true;
+  return error;
+}
+
 // XHR 的 readyState=3 会逐步更新 responseText；用它解析 SSE，避免依赖浏览器/Node stream。
 function postStreaming(url, body, headers, protocol, onDelta) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let offset = 0;
-    let pending = "";
-    let lastData = null;
+    let eventData = [];
+    let finalData = null;
+    let usage = null;
     let collected = "";
+    let complete = false;
+    let invalid = false;
+    let sawEvent = false;
     let settled = false;
 
     const fail = error => { if (!settled) { settled = true; reject(error); } };
-    const consumeLine = line => {
-      if (!line || !line.startsWith("data:")) return;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") return;
+    const consumeEvent = () => {
+      if (!eventData.length) return;
+      const payload = eventData.join("\n").trim();
+      eventData = [];
+      sawEvent = true;
+      if (payload === "[DONE]") {
+        if (protocol === "chat") complete = true;
+        return;
+      }
       const data = parseJson(payload);
-      if (!data) return;
-      lastData = data;
+      if (!data) { invalid = true; return; }
+      const state = finishState(data, protocol);
+      if (state === "invalid") invalid = true;
+      if (state === "complete") complete = true;
+      if (data.type === "response.completed") finalData = data.response;
+      if (data.usage || data.response?.usage) usage = data.usage || data.response.usage;
       const delta = streamDelta(data, protocol);
       if (delta) { collected += delta; onDelta(delta); }
     };
+    const consumeLine = line => {
+      if (!line) consumeEvent();
+      else if (line.startsWith("data:")) eventData.push(line.slice(5).replace(/^ /, ""));
+    };
     const consume = final => {
       const raw = xhr.responseText || "";
-      const delta = raw.slice(offset);
-      offset = raw.length;
-      pending += delta;
-      const lines = pending.split(/\r?\n/);
-      pending = lines.pop() || "";
-      lines.forEach(consumeLine);
-      if (final && pending) consumeLine(pending);
+      const end = final ? raw.length : raw.lastIndexOf("\n") + 1;
+      if (end > offset) {
+        raw.slice(offset, end).split(/\r?\n/).forEach((line, index, lines) => {
+          if (index < lines.length - 1 || line) consumeLine(line);
+        });
+        offset = end;
+      }
+      if (final) consumeEvent();
       return raw;
     };
 
@@ -256,26 +293,31 @@ function postStreaming(url, body, headers, protocol, onDelta) {
     xhr.timeout = 45000;
     Object.keys(headers).forEach(key => xhr.setRequestHeader(key, headers[key]));
     xhr.onreadystatechange = () => {
-      if (xhr.readyState === 3) consume(false);
-      if (xhr.readyState !== 4) return;
+      if (settled) return;
+      const success = xhr.status >= 200 && xhr.status < 300;
+      if (xhr.readyState === 3 && success) consume(false);
+      if (xhr.readyState !== 4 || !xhr.status) return;
+      if (!success) { fail(httpError(xhr.status, parseJson(xhr.responseText || ""))); return; }
       const raw = consume(true);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (!lastData) lastData = parseJson(raw.trim());
-        if (!settled) { settled = true; resolve({ data: lastData, collected }); }
-      } else {
-        fail(httpError(xhr.status, parseJson(raw.trim()) || raw));
+      if (sawEvent && (!complete || invalid)) {
+        fail(invalidTranslation("流式响应中断或未完成"));
+        return;
       }
+      settled = true;
+      resolve({ data: sawEvent ? finalData : parseJson(raw.trim()), collected, usage });
     };
     xhr.onerror = () => fail(new Error("网络请求失败"));
     xhr.ontimeout = () => fail(new Error("请求超时"));
-    xhr.onabort = () => fail(new Error("请求已取消"));
+    xhr.onabort = () => {
+      const error = new Error("请求已取消");
+      error.name = "AbortError";
+      fail(error);
+    };
     try { xhr.send(JSON.stringify(body)); } catch (e) { fail(e); }
   });
 }
 
-async function sendRequest(body, p, protocol, streaming, onDelta) {
-  const url = protocolEndpoint(p.base, protocol);
-  const headers = requestHeaders(p, protocol);
+async function sendRequest(url, body, headers, protocol, streaming, onDelta) {
   if (streaming) return postStreaming(url, body, headers, protocol, onDelta);
   return axios.post(url, body, { headers, timeout: 45000 });
 }
@@ -286,56 +328,72 @@ async function chatDetailed(messages, p, options) {
   if (!p.model) throw popclip.settingsRequiredError("请填写“模型”，或选一个有默认模型的接口预设");
 
   const protocol = protocolFor(p.presetName, p.model, options.goprotocol);
-  let streaming = options.streaming === true;
-  let body = requestBody(messages, p, options, protocol, streaming);
+  const url = protocolEndpoint(p, protocol);
+  const headers = requestHeaders(p, protocol);
+  const streaming = options.streaming !== false;
+  const body = requestBody(messages, p, options, protocol, streaming);
   const started = Date.now();
-  let attempts = 0;
-  let result;
   let collected = "";
+  let lastPreview = 0;
   const showPartial = delta => {
     collected += delta;
-    if (collected && streaming) popclip.showText(collected, { style: "compact", preview: false });
+    const now = Date.now();
+    if (now - lastPreview < 120) return;
+    const preview = cleanOutput(collected);
+    if (preview) {
+      lastPreview = now;
+      popclip.showText(preview, { style: "compact", preview: false });
+    }
   };
 
-  while (attempts < 2) {
+  for (let attempt = 0; ; attempt++) {
+    const useStream = streaming && attempt === 0;
     try {
-      result = await sendRequest(body, p, protocol, streaming, showPartial);
-      break;
+      const result = await sendRequest(url, { ...body, stream: useStream }, headers, protocol, useStream, showPartial);
+      if (finishState(result.data, protocol) === "invalid") {
+        throw invalidTranslation("接口未返回完整译文，请检查模型或输出长度限制");
+      }
+      const out = cleanOutput(responseText(result.data, protocol) || result.collected || "");
+      if (!out) throw invalidTranslation("接口返回为空，请检查模型或关闭思考模式");
+      return {
+        text: out,
+        elapsedMs: Date.now() - started,
+        tokens: tokenInfo(result.usage || result.data?.usage),
+      };
     } catch (e) {
+      if (canceledRequest(e)) throw e;
       const status = responseStatus(e);
-      // Some compatible proxies reject stream=true. Retry once as a normal request.
-      if (streaming && [400, 404, 405, 422].includes(status)) {
-        streaming = false;
-        body = requestBody(messages, p, options, protocol, false);
+      if (status === 401 || status === 403) throw popclip.settingsRequiredError("API Key 无效或无权限");
+      const streamUnsupported = useStream && (e.invalidTranslation || [400, 404, 405, 422].includes(status));
+      const transient = !e.invalidTranslation && retryableError(e);
+      if (attempt === 0 && (streamUnsupported || transient)) {
+        if (collected) popclip.showText("正在重新请求完整译文…", { style: "compact", preview: false });
+        if (transient && !streamUnsupported) await sleep(700);
         continue;
       }
-      if (status === 401 || status === 403) throw popclip.settingsRequiredError("API Key 无效或无权限");
-      attempts++;
-      if (attempts >= 2 || !retryableError(e)) throw new Error(responseDetail(e));
-      collected = "";
-      await sleep(350 * attempts);
+      const detail = e.invalidTranslation ? e.message : responseDetail(e);
+      const error = new Error(detail.split(p.key).join("***"));
+      error.canFailOver = e.invalidTranslation || transient || status === 402;
+      throw error;
     }
   }
-
-  const out = cleanOutput(responseText(result && result.data, protocol) || (result && result.collected) || collected);
-  if (!out) throw new Error("接口返回为空，请检查预设/模型/Base URL，或关闭思考模式");
-  return {
-    text: out,
-    elapsedMs: Date.now() - started,
-    tokens: tokenInfo(result && result.data && result.data.usage),
-  };
 }
 
-async function chat(messages, p, options) {
+async function chat(messages, p, options, onFallback) {
   try {
     return (await chatDetailed(messages, p, options)).text;
   } catch (primaryError) {
-    if (options.fallback !== true || settingsError(primaryError)) throw primaryError;
+    if (options.fallback === false || !primaryError.canFailOver) throw primaryError;
     const backup = provider2(options);
     if (!backup.key || !backup.model || (backup.base === p.base && backup.model === p.model)) throw primaryError;
     try {
-      return (await chatDetailed(messages, backup, options)).text;
+      const label = backup.presetName === "opencodego" ? "OpenCode Go" : backup.model;
+      popclip.showText("主接口暂不可用，正在使用备用接口：" + label, { style: "compact", preview: false });
+      const result = await chatDetailed(messages, backup, options);
+      if (onFallback) onFallback(backup);
+      return result.text;
     } catch (backupError) {
+      if (canceledRequest(backupError)) throw backupError;
       throw new Error("主接口失败：" + errorMessage(primaryError) + "；备用接口也失败：" + errorMessage(backupError));
     }
   }
@@ -348,25 +406,36 @@ function translateMessages(text, targetKey, options, variants) {
   ];
 }
 
-async function translateOne(text, options, variants, targetOverride) {
-  if (!HAS_LETTER.test(text)) return text;
-  return chat(translateMessages(text, targetKeyOf(options, targetOverride), options, variants), provider1(options), options);
-}
-
 async function runTranslate(text, options, variants, targetOverride) {
   const raw = String(text ?? "");
-  if (!options.apikey) throw popclip.settingsRequiredError();
+  if (!HAS_LETTER.test(raw)) return raw;
   const limit = maxCharsOf(options.maxchars);
-  const length = characterCount(raw);
-  if (limit > 0 && length > limit && options.chunklong === true && variants === 1) {
+  let target = targetKeyOf(options, targetOverride);
+  let provider = provider1(options);
+  const translate = (t, count) => chat(translateMessages(t, target, options, count), provider, options, backup => {
+    provider = backup;
+  });
+  if (limit > 0 && characterCount(raw) > limit && options.chunklong !== false && variants === 1) {
+    target = autoTargetFor(target, detectSourceKey(raw));
     const chunks = splitTextByLimit(raw, limit);
     const translated = [];
-    for (const chunk of chunks) translated.push(await translateOne(chunk, options, 1, targetOverride));
-    // Models trim leading/trailing line breaks; one separator keeps paragraph chunks readable.
-    return translated.join("\n");
+    for (const chunk of chunks) {
+      if (!HAS_LETTER.test(chunk)) {
+        translated.push(chunk);
+        continue;
+      }
+      const [, before, content, after] = chunk.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      const result = await translate(content, 1);
+      // 硬切处没有原文空格；非中日韩译文需要分隔词语。
+      const previous = translated[translated.length - 1];
+      const separator = /^[\p{Script=Latin}\p{N}]/u.test(result) &&
+        /[\p{Script=Latin}\p{N}\p{P}]$/u.test(previous || "") && !before ? " " : "";
+      translated.push(separator + before + result + after);
+    }
+    return translated.join("");
   }
   const t = guardInput(raw, limit);
-  return translateOne(t, options, variants, targetOverride);
+  return translate(t, variants);
 }
 
 // ---- 朗读（macOS say） ----
@@ -388,7 +457,6 @@ async function speak(text, voice, rate) {
 // ---- 命名风格 ----
 async function runNaming(text, options, style) {
   const t = guardInput(text, maxCharsOf(options.maxchars));
-  if (!options.apikey) throw popclip.settingsRequiredError();
   if (!HAS_LETTER.test(t)) return t;
   let prompt = NAMING_PROMPT;
   const g = String(options.glossary || "").trim();
@@ -400,6 +468,7 @@ async function runNaming(text, options, style) {
 // ---- 自定义动作 ----
 async function customAction(text, options) {
   const t = guardInput(text, maxCharsOf(options.maxchars));
+  if (!t.trim()) return t;
   const prompt = String(options.customprompt || "").trim() || "请把下面的文字润色得更通顺自然，保持原意，只输出结果：";
   return chat([{ role: "system", content: prompt }, { role: "user", content: t }], provider1(options), options);
 }
@@ -443,18 +512,22 @@ async function showLarge(text) {
 
 async function showGoModels(options) {
   const base = PRESETS.opencodego.baseurl;
-  const key = options.preset === "opencodego" ? options.apikey
-    : options.preset2 === "opencodego" ? options.apikey2 : "";
+  const primary = provider1(options);
+  const secondary = provider2(options);
+  const key = primary.presetName === "opencodego" && !primary.usingCustomBase ? primary.key
+    : secondary.presetName === "opencodego" && !secondary.usingCustomBase ? secondary.key : "";
   try {
     const headers = { Accept: "application/json" };
     if (key) headers.Authorization = "Bearer " + key;
-    const response = await axios.get(base + "/models", { headers, timeout: 15000 });
+    const response = await axios.get(base + "/v1/models", { headers, timeout: 15000 });
     const data = response.data && Array.isArray(response.data.data) ? response.data.data : [];
     const ids = data.map(item => typeof item === "string" ? item : item && item.id).filter(Boolean).sort();
     if (!ids.length) throw new Error("模型目录为空或返回格式不受支持");
-    await showLarge("OpenCode Go 当前模型（实时）\n\n" + ids.join("\n") + "\n\n提示：模型是否支持 /chat/completions 仍以官方目录为准。可在设置的“模型”里用 Other…手动填写新 ID。");
+    await showLarge("OpenCode Go 当前模型（实时）\n\n" + ids.join("\n") + "\n\n可在设置的“模型”里用 Other…手动填写新 ID。");
   } catch (e) {
-    throw new Error("读取 OpenCode Go 模型目录失败：" + errorMessage(e));
+    if (canceledRequest(e)) throw e;
+    const detail = responseDetail(e);
+    throw new Error("读取 OpenCode Go 模型目录失败：" + (key ? detail.split(key).join("***") : detail));
   }
 }
 
@@ -474,7 +547,7 @@ const moreSubmenu = [
   { title: "朗读译文", icon: "symbol:speaker.wave.3",
     code: async (input, options) => {
       const t = await runTranslate(input.text, options, 1);
-      const target = targetKeyOf(options) === "auto" ? detectSourceKey(t) : targetKeyOf(options);
+      const target = autoTargetFor(targetKeyOf(options), detectSourceKey(input.text));
       await speak(t, voiceOf(options, target), options.speakrate);
     } },
   { title: "译成…", icon: "symbol:character.textbox", submenu: translateToSubmenu },
@@ -486,7 +559,7 @@ const moreSubmenu = [
   { title: "语言学习卡", icon: "symbol:graduationcap",
     code: async (input, options) => {
       const t = guardInput(input.text, maxCharsOf(options.maxchars));
-      if (!options.apikey) throw popclip.settingsRequiredError();
+      if (!HAS_LETTER.test(t)) return;
       const tk = resolveLearningTarget(t, options.target);
       const out = await chat([{ role: "system", content: buildLearningPrompt(tk, options.target) }, { role: "user", content: t }], provider1(options), options);
       await showLarge(out);
@@ -515,6 +588,8 @@ const extension = {
   actions: [
     { title: "翻译", icon: "symbol:character.book.closed", after: "preview-result",
       code: async (input, options) => runTranslate(input.text, options, 1) },
+    { title: "翻译（日语方向）", icon: "text:日", after: "preview-result",
+      code: async (input, options) => runTranslate(input.text, options, 1, "auto-ja") },
     { title: "翻译并替换", icon: "symbol:character.cursor.ibeam", requirements: ["paste"], after: "paste-result", restorePasteboard: true,
       code: async (input, options) => runTranslate(input.text, options, 1) },
     { title: "备选译法", icon: "symbol:list.number",

@@ -2,7 +2,7 @@
 
 一个 macOS [PopClip](https://pilotmoon.com/popclip/) 扩展：选中文字即可翻译。默认使用 DeepSeek 官方 `deepseek-flash`，当前对应 DeepSeek V4.1 Flash；也支持多家 OpenAI 兼容接口和实验性的 OpenCode Go 多协议模型。
 
-> 当前版本：**v15.0**。需要 PopClip 2026.8.1（build 6221）或更高版本。
+> 当前版本：**v15.1**。需要 PopClip 2026.8.1（build 6221）或更高版本。
 
 ## 功能
 
@@ -10,7 +10,8 @@
 
 | 按钮 | 行为 |
 | --- | --- |
-| **翻译** | 自动判断方向，结果流式预览；完整译文进入剪贴板，点击预览可粘贴 |
+| **翻译** | 默认中文译成英文，其它语言译成简体中文；可在设置中更改目标语言 |
+| **翻译（日语方向）** | 中文译成日文，其它语言译成简体中文；可直接点选 |
 | **翻译并替换** | 在支持 Paste 的输入框中直接替换选中文字，并恢复原剪贴板 |
 | **备选译法** | 生成 2 / 3 / 4 个不同表达，复制并用全屏大字显示 |
 
@@ -27,28 +28,28 @@
 
 ### 稳定性与体验
 
-- SSE 流式显示；不支持流式的接口自动回退为完整响应
-- 主接口失败时可选自动使用第二接口
+- SSE 流式显示；中断或不支持流式时自动请求完整响应
+- 主接口暂不可用时自动使用已配置的 OpenCode Go，并在 PopClip 中提示
 - 408、429、5xx 和网络超时自动重试一次
-- 长文本按段落、换行和句末自动分段翻译
+- 长文本统一译文语言，按段落、换行和句末自动分段翻译
 - 术语表、目标语言、语气 / 领域设置
 - API Key 使用 macOS 钥匙串保存
 
 ## 安装
 
-1. 下载 `BidiTranslate.popclipextz`。
-2. 双击安装并按 PopClip 提示确认。
+1. 双击 `BidiTranslate.popclipext` 或 `BidiTranslate.popclipextz`。
+2. 按 PopClip 提示确认。
 3. 选中文字，打开扩展设置并填写 API Key。
 
 ## 默认配置
 
 - 接口预设：**DeepSeek API**
 - 模型：**`deepseek-flash`**（DeepSeek V4.1 Flash）
-- 目标语言：自动
+- 目标语言：自动（中文→英文，其它→简体中文）；日语方向可直接点选，也可设为默认
 - 关闭思考：开启
 - 流式显示：开启
 - 长文本自动分段：开启
-- 自动备用接口：关闭，避免用户不知情地产生额外用量
+- 自动备用接口：开启，默认 OpenCode Go（需填写第二个 API Key）
 
 ## 接口与模型
 
@@ -60,11 +61,11 @@
 | Kimi | `https://api.moonshot.cn/v1` | `kimi-k2.6` |
 | StepFun | `https://api.stepfun.com/v1` | `step-3.7-flash` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4.1-mini` |
-| OpenCode Go（实验） | `https://opencode.ai/zen/go/v1` | `deepseek-v4.1-flash` |
+| OpenCode Go（实验） | `https://opencode.ai/inference/go` | `deepseek-v4.1-flash` |
 
 ### OpenCode Go
 
-在“接口预设”选择 **OpenCode Go（实验）**，填写 OpenCode Console 创建的 Go API Key。当前支持：
+作为备用时，把 OpenCode Console 创建的 Go API Key 填在“第二个 API Key”。OpenCode Go 工作区需启用 Global 地区才能使用默认的 DeepSeek V4.1 Flash。作为主接口时，在“接口预设”选 **OpenCode Go（实验）** 并填写主 API Key。支持三种协议：
 
 - Chat Completions：DeepSeek、GLM、Kimi、MiMo、LongCat、Hy3 等
 - Responses：GPT、Grok、Muse Spark
@@ -78,7 +79,7 @@ OpenCode Go 官方主要面向编程代理流量，翻译场景属于实验性�
 
 ### 主接口失败时使用备用接口
 
-打开后，翻译、学习卡、命名风格和自定义动作遇到限流、超时或 5xx 时，会使用“第二个预设 / 模型”重试。需要配置第二个 API Key；与主接口完全相同的模型不会作为备用。
+翻译、学习卡、命名风格和自定义动作遇到配额不足（HTTP 402）、限流、超时、网络错误、5xx 或无有效译文时，会使用已配置的备用接口。跨厂商时使用第二个 API Key，并发送本次所选文字。主接口认证和参数错误会提示检查设置。升级后，旧版已保存的开关和第二个预设可能继续生效；如需默认备用路线，请确认开关已打开且第二个预设为 OpenCode Go。
 
 ### 流式显示
 
@@ -86,7 +87,7 @@ OpenCode Go 官方主要面向编程代理流量，翻译场景属于实验性�
 
 ### 长文本
 
-默认每次请求最多 24,000 个 Unicode 字符。打开长文本分段后，超出部分会顺序分段翻译并合并，可能产生多次请求。
+默认每次请求最多 24,000 个 Unicode 字符。自动模式会依据整段原文选定一个目标语言，再分段翻译并保留段落间距。只含汉字的长文按中文识别；遇到纯汉字日文，可在“更多 → 译成…”中指定中文。
 
 填 `0` 表示取消插件字符上限，同时也不会自动分段；这不代表厂商 API 没有上下文限制。
 
@@ -131,6 +132,7 @@ npm run build
 
 ## 更新日志
 
+- **v15.1**：新增日语方向，更新 OpenCode Go 端点并设为默认备用，修复流式中断和分段语言不一致。
 - **v15.0**：新增 SSE 流式预览；支持 OpenCode Go 的 Chat Completions、Responses 和 Anthropic Messages；新增协议自动识别与手动选择；完善备用接口、长文本分段、自动重试和实时 Go 模型目录。
 - **v14.0**：新增备用接口、长文本分段、429/5xx 重试和 Go 实时模型目录。
 - **v13.3**：修复 GLM-5.3 / GLM-5.3 Flash 不能关闭思考模式的问题。
@@ -145,6 +147,7 @@ BidiTranslate/
 ├── package.json
 ├── BidiTranslate.popclipextz
 ├── test/
+│   ├── actions.test.js
 │   ├── lib.test.js
 │   └── load.js
 └── BidiTranslate.popclipext/
@@ -159,7 +162,7 @@ BidiTranslate/
 - [PopClip JavaScript environment](https://www.popclip.app/dev/js-environment)
 - [DeepSeek Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing/)
 - [DeepSeek Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode)
-- [OpenCode Go](https://opencode.ai/v2/docs/console/go)
+- [OpenCode Go](https://opencode.ai/docs/console/go/)
 - [GLM Thinking](https://docs.z.ai/guides/capabilities/thinking)
 
 ## License

@@ -79,6 +79,13 @@ t("long text splits without losing source", () => {
   assert.equal(chunks.join(""), source);
   assert(chunks.every(chunk => characterCount(chunk) <= 8));
 });
+t("astral characters before a separator never expand a chunk past its limit", () => {
+  const source = "😀😀😀。ABC DEF";
+  const chunks = splitTextByLimit(source, 5);
+  assert.equal(chunks[0], "😀😀😀。");
+  assert.equal(chunks.join(""), source);
+  assert(chunks.every(chunk => characterCount(chunk) <= 5));
+});
 
 console.log("\nlanguage / prompts");
 t("English source voice", () => assert.equal(detectSourceKey("Hello world"), "en"));
@@ -96,6 +103,7 @@ t("naming prompt contains lowercase rule", () => assert.match(NAMING_PROMPT, /lo
 
 console.log("\ncleaning / naming / extra body");
 t("clean think block", () => assert.equal(cleanOutput("<think>x</think>正常"), "正常"));
+t("clean unfinished reasoning block", () => assert.equal(cleanOutput("<think>incomplete"), ""));
 t("clean source tags", () => assert.equal(cleanOutput("<source>hi</source>"), "hi"));
 t("preserve apostrophe", () => assert.equal(cleanOutput("don't stop"), "don't stop"));
 t("camel naming", () => assert.equal(toNaming("User Login Name", "camel"), "userLoginName"));
