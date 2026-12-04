@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import {
   PRESETS, TARGETS, NAMING_PROMPT, MODELS, MODEL_VALUES, MODEL_LABELS,
   modelFits, protocolFor, thinkOffFor, normalizeModel,
-  characterCount, maxCharsOf, splitTextByLimit, guardInput,
+  characterCount, maxCharsOf, splitTextByLimit, guardInput, resolveDisplayStyle,
   detectSourceKey, targetName, targetKeyOf, resolveLearningTarget,
   buildPrompt, buildLearningPrompt, cleanOutput, parseExtraBody,
   provider1, provider2, toNaming, toWords, HAS_LETTER,
@@ -84,13 +84,30 @@ t("astral characters before a separator never expand a chunk past its limit", ()
   const chunks = splitTextByLimit(source, 5);
   assert.equal(chunks[0], "😀😀😀。");
   assert.equal(chunks.join(""), source);
-  assert(chunks.every(chunk => characterCount(chunk) <= 5));
+  assert.every ? null : assert(chunks.every(chunk => characterCount(chunk) <= 5));
+});
+t("smart display chooses compact for short single-line and panel for multiline or long text", () => {
+  assert.equal(resolveDisplayStyle("你好世界", "smart"), "compact");
+  assert.equal(resolveDisplayStyle("第一段\n第二段", "smart"), "panel");
+  assert.equal(resolveDisplayStyle("a".repeat(60), "smart"), "panel");
+  assert.equal(resolveDisplayStyle("短句", "panel"), "panel");
+  assert.equal(resolveDisplayStyle("第一段\n第二段", "compact"), "compact");
+  assert.equal(resolveDisplayStyle("短句", "large"), "large");
 });
 
 console.log("\nlanguage / prompts");
 t("English source voice", () => assert.equal(detectSourceKey("Hello world"), "en"));
 t("Japanese source voice", () => assert.equal(detectSourceKey("こんにちは世界"), "ja"));
 t("Chinese source voice", () => assert.equal(detectSourceKey("你好世界"), "zh"));
+t("Chinese tech text with English terms detected as zh", () => {
+  assert.equal(detectSourceKey("请帮我配置 Kubernetes Deployment 和 StatefulSet"), "zh");
+});
+t("accented Latin words detected with Unicode boundaries", () => {
+  assert.equal(detectSourceKey("você está bem"), "pt");
+  assert.equal(detectSourceKey("¿Cómo estás hoy?"), "es");
+  assert.equal(detectSourceKey("perché non vieni"), "it");
+  assert.equal(detectSourceKey("für dich"), "de");
+});
 t("target name", () => assert.equal(targetName("en"), "English"));
 t("custom target name", () => assert.equal(targetName("Cantonese"), "Cantonese"));
 t("target override wins", () => assert.equal(targetKeyOf({ target: "zh" }, "en"), "en"));
@@ -103,8 +120,11 @@ t("naming prompt contains lowercase rule", () => assert.match(NAMING_PROMPT, /lo
 
 console.log("\ncleaning / naming / extra body");
 t("clean think block", () => assert.equal(cleanOutput("<think>x</think>正常"), "正常"));
+t("clean orphan closing think tag", () => assert.equal(cleanOutput("reasoning step\n</think>\n正常结果"), "正常结果"));
 t("clean unfinished reasoning block", () => assert.equal(cleanOutput("<think>incomplete"), ""));
 t("clean source tags", () => assert.equal(cleanOutput("<source>hi</source>"), "hi"));
+t("strip added quotes when source has no quotes", () => assert.equal(cleanOutput("“你好”", "Hello"), "你好"));
+t("preserve quotes when source itself is quoted", () => assert.equal(cleanOutput("“你好”", '"Hello"'), "“你好”"));
 t("preserve apostrophe", () => assert.equal(cleanOutput("don't stop"), "don't stop"));
 t("camel naming", () => assert.equal(toNaming("User Login Name", "camel"), "userLoginName"));
 t("Pascal naming", () => assert.equal(toNaming("User Login Name", "pascal"), "UserLoginName"));

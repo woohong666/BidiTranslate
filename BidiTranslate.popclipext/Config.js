@@ -9,7 +9,7 @@
 import axios from "axios";
 import {
   PRESETS, VOICE, HAS_LETTER, NAMING_PROMPT, MODEL_VALUES, MODEL_LABELS,
-  DEFAULT_MAX_INPUT_CHARS, characterCount, guardInput, maxCharsOf, splitTextByLimit,
+  DEFAULT_MAX_INPUT_CHARS, characterCount, guardInput, maxCharsOf, splitTextByLimit, resolveDisplayStyle,
   thinkOffFor, protocolFor, detectSourceKey, targetKeyOf, autoTargetFor, resolveLearningTarget,
   buildPrompt, buildLearningPrompt, cleanOutput, parseExtraBody,
   provider1, provider2, toNaming,
@@ -55,6 +55,11 @@ const options = [
   { identifier: "tone", type: "multiple", label: "语气 / 领域",
     values: ["general", "tech", "formal", "casual", "marketing", "academic"],
     valueLabels: ["通用（默认）", "技术", "正式书面", "日常口语", "营销文案", "学术"], defaultValue: "general" },
+  { identifier: "resultdisplay", type: "multiple", label: "译文显示",
+    values: ["smart", "panel", "compact", "large"],
+    valueLabels: ["智能（短句单行 / 长文阅读窗，默认）", "分段阅读窗（正常字号，可滚动）", "单行预览（点击粘贴）", "全屏大字"],
+    defaultValue: "smart",
+    description: "智能模式：短句用 PopClip 单行气泡，多段或长文弹出分段式悬浮阅读窗；均自动复制到剪贴板，按 Esc 或点击外部关闭。" },
   { identifier: "variantcount", type: "multiple", label: "备选译法数量",
     values: ["2", "3", "4"], valueLabels: ["2 个", "3 个（默认）", "4 个"], defaultValue: "3" },
 
@@ -62,7 +67,7 @@ const options = [
   { identifier: "disablethinking", type: "boolean", label: "关闭思考模式（更快）", defaultValue: true,
     description: "默认勾选。各模型按能力关闭思考或降为 low；GLM-5.3 / Flash 不支持关闭思考，会自动使用 low。自定义 Base URL 不注入参数。" },
   { identifier: "streaming", type: "boolean", label: "流式显示结果", defaultValue: true,
-    description: "翻译生成过程中逐步更新 PopClip 预览；不支持流式的接口会自动回退为完整响应。粘贴仍在完整结果返回后执行。" },
+    description: "智能 / 单行预览模式会逐步显示译文；阅读窗与全屏大字等待完整译文后展示。接口不支持流式时会自动改用普通请求。" },
   { identifier: "fallback", type: "boolean", label: "主接口失败时使用备用接口", defaultValue: true,
     description: "主接口遇到额度不足、限流、网络错误、5xx 或无有效译文时，使用已配置的第二个接口。跨厂商需要第二个 API Key，选中文字会发送给备用接口。" },
   { identifier: "chunklong", type: "boolean", label: "长文本自动分段翻译", defaultValue: true,
@@ -159,18 +164,24 @@ function streamDelta(data, protocol) {
 
 function finishState(data, protocol) {
   if (!data || typeof data !== "object") return "";
-  if (data.error || ["error", "response.failed", "response.incomplete", "response.refusal.done"].includes(data.type)) return "invalid";
+  if (data.type === "response.incomplete") return "truncated";
+  if (data.error || ["error", "response.failed", "response.refusal.done"].includes(data.type)) return "invalid";
   if (protocol === "responses") {
     if (data.type === "response.completed" || data.status === "completed") return "complete";
-    return ["failed", "incomplete", "cancelled"].includes(data.status) ? "invalid" : "";
+    if (data.status === "incomplete") return "truncated";
+    return ["failed", "cancelled"].includes(data.status) ? "invalid" : "";
   }
   if (protocol === "anthropic") {
     const reason = data.stop_reason || data.delta?.stop_reason;
+    if (reason === "max_tokens") return "truncated";
     if (reason && !["end_turn", "stop_sequence"].includes(reason)) return "invalid";
     return data.type === "message_stop" ? "complete" : "";
   }
   const reason = data.choices?.[0]?.finish_reason;
-  return reason ? (reason === "stop" ? "complete" : "invalid") : "";
+  if (!reason) return "";
+  if (reason === "stop") return "complete";
+  if (reason === "length") return "truncated";
+  return "invalid";
 }
 
 function protocolEndpoint(p, protocol) {
@@ -192,7 +203,7 @@ function requestHeaders(p, protocol) {
   else headers.Authorization = "Bearer " + p.key;
   if (p.presetName === "opencodego") {
     // Each PopClip translation is a one-request conversation; identify the client truthfully.
-    headers["User-Agent"] = "BidiTranslate-PopClip/15.1";
+    headers["User-Agent"] = "BidiTranslate-PopClip/15.1.1";
     headers["x-opencode-session"] = "ses_" + util.randomUuid();
   }
   return headers;
@@ -206,7 +217,8 @@ function requestBody(messages, p, options, protocol, streaming) {
     body.instructions = system;
     body.input = user.length === 1 ? contentText(user[0].content) : user.map(m => ({ role: m.role, content: contentText(m.content) }));
   } else if (protocol === "anthropic") {
-    body.max_tokens = 4096;
+    const userChars = user.reduce((sum, m) => sum + characterCount(contentText(m.content)), 0);
+    body.max_tokens = Math.min(16384, Math.max(8192, Math.ceil(userChars * 1.5)));
     if (system) body.system = system;
     body.messages = user.map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: contentText(m.content) }));
   } else {
@@ -216,8 +228,11 @@ function requestBody(messages, p, options, protocol, streaming) {
     const off = thinkOffFor(p.model);
     if (off) Object.assign(body, off);
   }
-  const temp = parseFloat(options.temperature);
-  if (!isNaN(temp)) body.temperature = temp;
+  const rawTemp = String(options.temperature ?? "").trim();
+  if (rawTemp) {
+    const temp = Number(rawTemp);
+    if (Number.isFinite(temp) && temp >= 0 && temp <= 2) body.temperature = temp;
+  }
   Object.assign(body, parseExtraBody(options.extrabody));
   return body;
 }
@@ -232,9 +247,10 @@ function httpError(status, data) {
   return e;
 }
 
-function invalidTranslation(message) {
+function invalidTranslation(message, extra) {
   const error = new Error(message);
   error.invalidTranslation = true;
+  if (extra) Object.assign(error, extra);
   return error;
 }
 
@@ -249,6 +265,7 @@ function postStreaming(url, body, headers, protocol, onDelta) {
     let collected = "";
     let complete = false;
     let invalid = false;
+    let truncated = false;
     let sawEvent = false;
     let settled = false;
 
@@ -265,10 +282,14 @@ function postStreaming(url, body, headers, protocol, onDelta) {
       const data = parseJson(payload);
       if (!data) { invalid = true; return; }
       const state = finishState(data, protocol);
+      if (state === "truncated") truncated = true;
       if (state === "invalid") invalid = true;
       if (state === "complete") complete = true;
       if (data.type === "response.completed") finalData = data.response;
-      if (data.usage || data.response?.usage) usage = data.usage || data.response.usage;
+      const nextUsage = data.usage || data.response?.usage || data.message?.usage;
+      if (nextUsage && typeof nextUsage === "object") {
+        usage = usage ? Object.assign({}, usage, nextUsage) : Object.assign({}, nextUsage);
+      }
       const delta = streamDelta(data, protocol);
       if (delta) { collected += delta; onDelta(delta); }
     };
@@ -299,6 +320,10 @@ function postStreaming(url, body, headers, protocol, onDelta) {
       if (xhr.readyState !== 4 || !xhr.status) return;
       if (!success) { fail(httpError(xhr.status, parseJson(xhr.responseText || ""))); return; }
       const raw = consume(true);
+      if (sawEvent && truncated) {
+        fail(invalidTranslation("译文因长度限制被截断，请调大 max_tokens 或缩小选区", { truncated: true }));
+        return;
+      }
       if (sawEvent && (!complete || invalid)) {
         fail(invalidTranslation("流式响应中断或未完成"));
         return;
@@ -332,14 +357,16 @@ async function chatDetailed(messages, p, options) {
   const headers = requestHeaders(p, protocol);
   const streaming = options.streaming !== false;
   const body = requestBody(messages, p, options, protocol, streaming);
+  const sourceText = messages.filter(m => m.role === "user").map(m => contentText(m.content)).join("\n");
   const started = Date.now();
   let collected = "";
   let lastPreview = 0;
   const showPartial = delta => {
     collected += delta;
+    if (!options.showPartial) return;
     const now = Date.now();
     if (now - lastPreview < 120) return;
-    const preview = cleanOutput(collected);
+    const preview = cleanOutput(collected, sourceText);
     if (preview) {
       lastPreview = now;
       popclip.showText(preview, { style: "compact", preview: false });
@@ -350,10 +377,14 @@ async function chatDetailed(messages, p, options) {
     const useStream = streaming && attempt === 0;
     try {
       const result = await sendRequest(url, { ...body, stream: useStream }, headers, protocol, useStream, showPartial);
-      if (finishState(result.data, protocol) === "invalid") {
+      const state = finishState(result.data, protocol);
+      if (state === "truncated") {
+        throw invalidTranslation("译文因长度限制被截断，请调大 max_tokens 或缩小选区", { truncated: true });
+      }
+      if (state === "invalid") {
         throw invalidTranslation("接口未返回完整译文，请检查模型或输出长度限制");
       }
-      const out = cleanOutput(responseText(result.data, protocol) || result.collected || "");
+      const out = cleanOutput(responseText(result.data, protocol) || result.collected || "", sourceText);
       if (!out) throw invalidTranslation("接口返回为空，请检查模型或关闭思考模式");
       return {
         text: out,
@@ -364,10 +395,10 @@ async function chatDetailed(messages, p, options) {
       if (canceledRequest(e)) throw e;
       const status = responseStatus(e);
       if (status === 401 || status === 403) throw popclip.settingsRequiredError("API Key 无效或无权限");
-      const streamUnsupported = useStream && (e.invalidTranslation || [400, 404, 405, 422].includes(status));
+      const streamUnsupported = useStream && ((e.invalidTranslation && !e.truncated) || [400, 404, 405, 422].includes(status));
       const transient = !e.invalidTranslation && retryableError(e);
       if (attempt === 0 && (streamUnsupported || transient)) {
-        if (collected) popclip.showText("正在重新请求完整译文…", { style: "compact", preview: false });
+        if (collected && options.showPartial) popclip.showText("正在重新请求完整译文…", { style: "compact", preview: false });
         if (transient && !streamUnsupported) await sleep(700);
         continue;
       }
@@ -418,14 +449,24 @@ async function runTranslate(text, options, variants, targetOverride) {
   if (limit > 0 && characterCount(raw) > limit && options.chunklong !== false && variants === 1) {
     target = autoTargetFor(target, detectSourceKey(raw));
     const chunks = splitTextByLimit(raw, limit);
+    const totalChunks = chunks.filter(c => HAS_LETTER.test(c)).length;
+    const chunkOptions = Object.assign({}, options, { showPartial: false });
+    const translateChunk = t => chat(translateMessages(t, target, chunkOptions, 1), provider, chunkOptions, backup => {
+      provider = backup;
+    });
     const translated = [];
+    let current = 0;
     for (const chunk of chunks) {
       if (!HAS_LETTER.test(chunk)) {
         translated.push(chunk);
         continue;
       }
+      current += 1;
+      if (totalChunks > 1) {
+        popclip.showText("正在翻译第 " + current + "/" + totalChunks + " 段…", { style: "compact", preview: false });
+      }
       const [, before, content, after] = chunk.match(/^(\s*)([\s\S]*?)(\s*)$/);
-      const result = await translate(content, 1);
+      const result = await translateChunk(content);
       // 硬切处没有原文空格；非中日韩译文需要分隔词语。
       const previous = translated[translated.length - 1];
       const separator = /^[\p{Script=Latin}\p{N}]/u.test(result) &&
@@ -439,19 +480,26 @@ async function runTranslate(text, options, variants, targetOverride) {
 }
 
 // ---- 朗读（macOS say） ----
+const MAX_SPEAK_CHARS = 100000;
+
 async function speak(text, voice, rate) {
+  const content = String(text ?? "");
+  if (!content.trim()) return;
+  if (characterCount(content) > MAX_SPEAK_CHARS) {
+    throw new Error("朗读文本过长（超过 " + MAX_SPEAK_CHARS + " 字符），请缩小选择范围");
+  }
   const v = String(voice || "").trim();
   const r = parseInt(rate, 10);
-  const extra = r > 0 ? ["-r", String(r)] : [];
+  const extra = r >= 80 && r <= 500 ? ["-r", String(r)] : [];
   if (v) {
     try {
-      await $`printf '%s' ${text} | /usr/bin/say -v ${v} ${extra} -f -`;
+      await $`printf '%s' ${content} | /usr/bin/say -v ${v} ${extra} -f -`;
       return;
     } catch (e) {
       if (e && e.terminationReason === "uncaughtSignal") throw e;
     }
   }
-  await $`printf '%s' ${text} | /usr/bin/say ${extra} -f -`;
+  await $`printf '%s' ${content} | /usr/bin/say ${extra} -f -`;
 }
 
 // ---- 命名风格 ----
@@ -498,6 +546,7 @@ async function compare(text, options) {
       const r = await chatDetailed(translateMessages(t, tk, options, 1), p, compareOptions);
       return { ...r, ok: true };
     } catch (e) {
+      if (canceledRequest(e)) throw e;
       return { text: "（失败：" + (e && e.message ? e.message : "请检查该模型设置") + "）", elapsedMs: Date.now() - started, tokens: "", ok: false };
     }
   };
@@ -508,6 +557,52 @@ async function compare(text, options) {
 async function showLarge(text) {
   await popclip.copyText(text);
   popclip.showText(text, { style: "large" });
+}
+
+async function showPanel(text) {
+  await popclip.copyText(text);
+  if (typeof $ !== "function") {
+    popclip.showText(text, { style: "large" });
+    return;
+  }
+  const tmp = "/tmp/bidi-translate-" + util.randomUuid() + ".txt";
+  try {
+    await $`umask 077 && printf '%s' ${text} > ${tmp} && nohup /usr/bin/osascript -l JavaScript ./panel.js ${tmp} </dev/null >/dev/null 2>&1 &`;
+  } catch (_) {
+    popclip.showText(text, { style: "large" });
+  }
+}
+
+async function showDocument(text, options) {
+  if (options && options.resultdisplay === "large") {
+    await showLarge(text);
+  } else {
+    await showPanel(text);
+  }
+}
+
+async function displayResult(text, options) {
+  if (!String(text ?? "").trim()) return text;
+  const style = resolveDisplayStyle(text, options.resultdisplay);
+  if (style === "compact") {
+    await popclip.copyText(text);
+    popclip.showText(text, { style: "compact", preview: true });
+  } else if (style === "panel") {
+    await showPanel(text);
+  } else {
+    await showLarge(text);
+  }
+  return text;
+}
+
+function shouldStreamPreview(options) {
+  const mode = options && options.resultdisplay;
+  return !mode || mode === "smart" || mode === "compact";
+}
+
+async function displayTranslation(input, options, targetOverride) {
+  const text = await runTranslate(input.text, { ...options, showPartial: shouldStreamPreview(options) }, 1, targetOverride);
+  return displayResult(text, options);
 }
 
 async function showGoModels(options) {
@@ -523,7 +618,7 @@ async function showGoModels(options) {
     const data = response.data && Array.isArray(response.data.data) ? response.data.data : [];
     const ids = data.map(item => typeof item === "string" ? item : item && item.id).filter(Boolean).sort();
     if (!ids.length) throw new Error("模型目录为空或返回格式不受支持");
-    await showLarge("OpenCode Go 当前模型（实时）\n\n" + ids.join("\n") + "\n\n可在设置的“模型”里用 Other…手动填写新 ID。");
+    await showDocument("OpenCode Go 当前模型（实时）\n\n" + ids.join("\n") + "\n\n可在设置的“模型”里用 Other…手动填写新 ID。", options);
   } catch (e) {
     if (canceledRequest(e)) throw e;
     const detail = responseDetail(e);
@@ -537,8 +632,7 @@ const voiceOf = (options, key) => String(options.voice || "").trim() || VOICE[ke
 const targetOpt = options.find(o => o.identifier === "target");
 const translateToSubmenu = targetOpt.values.map((v, i) => ({
   title: targetOpt.valueLabels[i],
-  after: "preview-result",
-  code: (input, opts) => runTranslate(input.text, opts, 1, v),
+  code: (input, opts) => displayTranslation(input, opts, v),
 }));
 
 const moreSubmenu = [
@@ -547,14 +641,14 @@ const moreSubmenu = [
   { title: "朗读译文", icon: "symbol:speaker.wave.3",
     code: async (input, options) => {
       const t = await runTranslate(input.text, options, 1);
-      const target = autoTargetFor(targetKeyOf(options), detectSourceKey(input.text));
+      const target = detectSourceKey(t) || autoTargetFor(targetKeyOf(options), detectSourceKey(input.text));
       await speak(t, voiceOf(options, target), options.speakrate);
     } },
   { title: "译成…", icon: "symbol:character.textbox", submenu: translateToSubmenu },
   { title: "双语对照", icon: "symbol:rectangle.split.2x1",
     code: async (input, options) => {
       const t = await runTranslate(input.text, options, 1);
-      await showLarge(t + "\n\n————— 原文 —————\n" + input.text);
+      await showDocument(t + "\n\n————— 原文 —————\n" + input.text, options);
     } },
   { title: "语言学习卡", icon: "symbol:graduationcap",
     code: async (input, options) => {
@@ -562,7 +656,7 @@ const moreSubmenu = [
       if (!HAS_LETTER.test(t)) return;
       const tk = resolveLearningTarget(t, options.target);
       const out = await chat([{ role: "system", content: buildLearningPrompt(tk, options.target) }, { role: "user", content: t }], provider1(options), options);
-      await showLarge(out);
+      await showDocument(out, options);
     } },
   { title: "命名风格", icon: "symbol:chevron.left.forwardslash.chevron.right", submenu: [
       { title: "camelCase", requirements: ["paste"], after: "paste-result", restorePasteboard: true,
@@ -575,27 +669,33 @@ const moreSubmenu = [
         code: async (input, options) => runNaming(input.text, options, "kebab") },
     ] },
   { title: "模型对比", icon: "symbol:arrow.left.arrow.right",
-    code: async (input, options) => { const out = await compare(input.text, options); if (out) await showLarge(out); } },
+    code: async (input, options) => { const out = await compare(input.text, options); if (out) await showDocument(out, options); } },
   { title: "Go 模型目录", icon: "symbol:list.bullet.rectangle",
     code: async (input, options) => { await showGoModels(options); } },
   { separator: true },
-  { title: "自定义动作", icon: "symbol:wand.and.stars", after: "preview-result",
-    code: async (input, options) => customAction(input.text, options) },
+  { title: "自定义动作", icon: "symbol:wand.and.stars",
+    code: async (input, options) => {
+      const out = await customAction(input.text, { ...options, showPartial: shouldStreamPreview(options) });
+      return displayResult(out, options);
+    } },
 ];
 
 const extension = {
   options,
   actions: [
-    { title: "翻译", icon: "symbol:character.book.closed", after: "preview-result",
-      code: async (input, options) => runTranslate(input.text, options, 1) },
-    { title: "翻译（日语方向）", icon: "text:日", after: "preview-result",
-      code: async (input, options) => runTranslate(input.text, options, 1, "auto-ja") },
+    { title: "翻译", icon: "symbol:character.book.closed",
+      code: (input, options) => displayTranslation(input, options) },
+    { title: "翻译（日语方向）", icon: "text:日",
+      code: (input, options) => displayTranslation(input, options, "auto-ja") },
     { title: "翻译并替换", icon: "symbol:character.cursor.ibeam", requirements: ["paste"], after: "paste-result", restorePasteboard: true,
-      code: async (input, options) => runTranslate(input.text, options, 1) },
+      code: async (input, options) => {
+        if (!HAS_LETTER.test(String(input.text ?? ""))) return null;
+        return runTranslate(input.text, options, 1);
+      } },
     { title: "备选译法", icon: "symbol:list.number",
       code: async (input, options) => {
         const out = await runTranslate(input.text, options, parseInt(options.variantcount, 10) || 3);
-        await showLarge(out);
+        await showDocument(out, options);
       } },
     { title: "更多", icon: "symbol:ellipsis.circle", submenu: moreSubmenu },
   ],
